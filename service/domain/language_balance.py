@@ -1,7 +1,7 @@
 """Balance language coverage, deadlines and available reading space for the next issue."""
 from collections import Counter
 
-from . import feeds, operations, planning
+from . import calibration, feeds, operations, planning
 
 
 REQUIRED = ("languages", "space", "required_topics", "previous_coverage", "issue")
@@ -41,8 +41,11 @@ def query(data):
         raise ValueError("Previous coverage must name every requested language")
     return {"languages": languages, "space": feeds.number(data["space"], "space", 5, 720),
             "required_topics": feeds.tags(data["required_topics"], "required_topics", 5),
-            "previous_coverage": {name: feeds.number(count, name, 0, 30) for name, count in coverage.items()},
-            "issue": feeds.token(data["issue"], "issue"), "limit": feeds.number(data.get("limit", 3), "limit", 1, 6)}
+            # Raw sample counts may be scaled up together (same proportions);
+            # calibration normalizes them, so no small fixed ceiling applies.
+            "previous_coverage": calibration.validate_counts(coverage, languages),
+            "issue": feeds.token(data["issue"], "issue"),
+            "limit": feeds.number(data.get("limit", 3), "limit", 1, 6)}
 
 
 def editions(row, actual, request, release_at):
@@ -63,10 +66,19 @@ def editions(row, actual, request, release_at):
     return eligible, None if eligible else "no_verified_edition_fits"
 
 
-def packing(groups, request, release_at):
+def packing(groups, request, release_at, basis=None):
     language_bit = {item: 1 << index for index, item in enumerate(request["languages"])}
     topic_bit = {item: 1 << index for index, item in enumerate(request["required_topics"])}
     goal = (1 << len(topic_bit)) - 1
+    if basis is None:
+        # Direct callers (and unit checks) get the same scale-invariant
+        # calibration derived from the variants actually on offer.
+        basis = calibration.compute_basis(
+            request["languages"], request["previous_coverage"],
+            calibration.opportunities_from_groups(groups), (), issue=request.get("issue"))
+    weights = basis["gap_weights"]
+    current_priority = basis.get("current_gap_language") or basis.get("priority_language")
+    promise_languages = tuple(basis.get("promise_languages", ()))
     # Each row can appear once. For identical budget and coverage only the best utility survives.
     frontier = {(0, 0, 0): (0, ())}
     for variants in groups:
@@ -92,10 +104,24 @@ def packing(groups, request, release_at):
         if topics != goal:
             continue
         coverage = {item["language"] for item in chosen}
-        benefit = sum(30 - request["previous_coverage"][language] for language in coverage)
-        key = -len(coverage), -(value + benefit), cost, tuple((item["id"], item["language"]) for item in chosen)
-        ranked.append((key, chosen))
-    return sorted(ranked, key=lambda item: item[0])[:request["limit"]]
+        # Scale-free calibration term: fixed-point gap weights derived from
+        # normalized shares, so enlarging the historical sample never moves
+        # the order by itself.
+        calibration_value = sum(weights.get(language, 0) for language in coverage)
+        utility = value + calibration_value
+        # Hard rule: the period's largest current gap must be in the first
+        # recommendation whenever a feasible complete layout can carry it.
+        current_gap_miss = 0 if current_priority is None or current_priority in coverage else 1
+        # Carry-over promises are adjudicated oldest-first; missing an older
+        # promise costs more than missing a newer one.
+        carry_miss = sum(len(promise_languages) - index
+                         for index, language in enumerate(promise_languages)
+                         if language not in coverage)
+        key = (current_gap_miss, carry_miss, -len(coverage), -utility, cost,
+               tuple((item["id"], item["language"]) for item in chosen))
+        ranked.append((key, chosen, utility))
+    ranked.sort(key=lambda item: item[0])
+    return [(key, chosen) for key, chosen, _utility in ranked[:request["limit"]]]
 
 
 def quality(group):
@@ -103,7 +129,7 @@ def quality(group):
     return -value, tuple((entry["id"], entry["language"]) for entry in chosen)
 
 
-def propose(rows, request, states, start, end, booked):
+def propose(rows, request, states, start, end, booked, context=None):
     groups, omitted = [], {}
     issue_claim = planning.claim(request["issue"], start, end)
     if planning.conflicts([issue_claim], booked):
@@ -114,8 +140,15 @@ def propose(rows, request, states, start, end, booked):
             omitted[row["id"]] = failure
         else:
             groups.append(eligible)
+    promises = (context or {}).get("promises", ())
+    basis = calibration.compute_basis(
+        request["languages"], request["previous_coverage"],
+        calibration.opportunities_from_groups(groups), promises,
+        issue=request["issue"])
+    if context is not None:
+        context["calibration"] = basis
     choices = []
-    for key, selected in packing(groups, request, start):
+    for key, selected in packing(groups, request, start, basis):
         identity = "+".join(f"{item['id']}:{item['language']}" for item in selected)
         # Use a digest for longer compound identifiers so references remain tractable.
         if len(identity) > 300:
@@ -123,10 +156,10 @@ def propose(rows, request, states, start, end, booked):
             identity = payload_hash([request["issue"], identity])
         counts = Counter(item["language"] for item in selected)
         ordered = sorted(selected, key=lambda item: (not item["urgent"], item["deadline"], item["id"]))
-        evidence = {"issue": request["issue"], "language_counts": dict(counts), "words": key[2],
-                    "editions": ordered, "unused_words": request["space"] - key[2]}
+        evidence = {"issue": request["issue"], "language_counts": dict(counts), "words": key[4],
+                    "editions": ordered, "unused_words": request["space"] - key[4]}
         versions = operations.referenced(states, [item["id"] for item in selected])
-        choices.append(planning.option(identity, -key[1], [issue_claim], evidence, versions))
+        choices.append(planning.option(identity, -key[3], [issue_claim], evidence, versions))
     if not choices:
         omitted[request["issue"]] = "required_topics_not_feasible"
     return choices, omitted

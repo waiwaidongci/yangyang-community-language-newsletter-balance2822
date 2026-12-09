@@ -1,5 +1,5 @@
 """Bind the online feed, facts, planning and review operations."""
-from . import feeds, handoffs, operations, planning
+from . import calibration, feeds, handoffs, operations, planning
 from . import language_balance as rules
 
 
@@ -7,6 +7,7 @@ def configure(db):
     feeds.configure(db)
     operations.configure(db)
     planning.configure(db)
+    calibration.configure(db)
     handoffs.configure(db)
 
 
@@ -48,6 +49,7 @@ ACTIONS = {
     "facts-at": operations.by_subject,
     "feed-fact-changes": operations.changes,
     "compare-live-facts": operations.reconcile,
+    **calibration.ACTIONS,
     **rules.ACTIONS,
 }
 

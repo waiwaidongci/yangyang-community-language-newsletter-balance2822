@@ -45,6 +45,7 @@ service/             业务服务包
     feeds.py           Compile source rows into immutable releases and activate them conditionally.
     handoffs.py        Turn one live recommendation into a reviewed handoff, booking its claim atomically.
     language_balance.py Balance language coverage, deadlines and available reading space for the next issue.
+    calibration.py     Scale-invariant coverage gaps from recent counts plus current opportunities, the carry-promise queue and frozen calibration records.
     operations.py      Track source-independent live facts, including timestamped corrections and removals.
     planning.py        Save recommendations along with the evidence and usage claims each proposes.
     workflow.py        Bind the online feed, facts, planning and review operations.
@@ -58,6 +59,17 @@ requirements.txt     依赖清单
 pyproject.toml       Python 版本及项目元数据
 Makefile             test、demo 和 run 快捷命令
 ```
+
+## 历史覆盖校准
+
+`balance-newsletter-editions` 的排序依据由 `service/domain/calibration.py` 统一计算，并随计划冻结保存（计划响应的 `calibration` 字段、`business_plans.calibration` 与 `coverage_calibrations` 表）：
+
+- 校准缺口使用归一化比例（近期已刊份额对比当期可刊机会份额），历史样本同比例放大任意倍数都不会改变顺序；整份精确有理比值与定点权重一并留痕。
+- 某语种当期没有任何可刊稿（未审、撤稿、过期或超字数）时，不进入缺口与首选约束，只在 `excluded_languages` 中说明。
+- 当期缺口最大的语种必须出现在首选结果中（只要存在覆盖全部必需主题的可行编排）。
+- 往期承诺（`coverage_promises`）按“最早未兑现优先、再比缺口、再比语种声明顺序”由服务裁决；签发布局实际覆盖的语种承诺自动兑现，取消签发则重新挂起。
+- 同一 `plan_id` 重试直接返回已保存计划，不重算校准样本；签发、取消、完结都不会删除校准记录。
+- `inspect-coverage-calibration`（别名 `calibration-history`）可按 `plan_id`/`issue` 回看原始依据，或列出最近至多 100 期记录并返回 O(n) 汇总。
 
 ## 操作资料
 

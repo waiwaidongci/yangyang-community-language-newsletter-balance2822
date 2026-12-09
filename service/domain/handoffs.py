@@ -3,7 +3,7 @@ import json
 
 from ..codec import encode
 from ..errors import ServiceError
-from . import feeds, planning
+from . import calibration, feeds, planning
 
 
 STATES = {"review": {"approve": "approved", "reject": "declined", "cancel": "cancelled"},
@@ -106,11 +106,17 @@ def transition(db, data, rules):
             raise ServiceError(409, validity, "This recommendation needs to be refreshed before approval")
         db.executemany("INSERT INTO work_claims VALUES (?, ?, ?, ?)", [(identity, claim["subject"], claim["start_at"],
                       claim["end_at"]) for claim in confirmed["claims"]])
+        # Issuance realizes the calibration promises carried by the covered
+        # languages; the ledger keeps the history and the handoff linkage.
+        calibration.fulfill_for_option(db, identity, confirmed, at)
     if action == "complete" and at < plan["start_at"]:
         raise ServiceError(409, "completion_early", "Completion cannot predate the service window")
     db.execute("UPDATE work_handoffs SET state=?, sequence=?, touched_at=? WHERE id=?", (following, sequence + 1, at, identity))
     db.execute("INSERT INTO work_transitions VALUES (?, ?, ?, ?, ?, ?, ?)",
                (identity, sequence + 1, action, actor, at, note, following))
+    if action == "cancel":
+        # Cancelling an issued layout releases the coverage it had promised.
+        calibration.reopen_handoff(db, identity, at)
     return present(db, get(db, identity))
 
 

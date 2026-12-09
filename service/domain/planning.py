@@ -3,7 +3,7 @@ import json
 
 from ..codec import encode, payload_hash
 from ..errors import ServiceError
-from . import feeds, operations
+from . import calibration, feeds, operations
 
 
 COMMON = ("plan_id", "known_at", "start_at", "end_at")
@@ -14,7 +14,8 @@ def configure(db):
         CREATE TABLE IF NOT EXISTS business_plans (
             plan_id TEXT PRIMARY KEY, version INTEGER NOT NULL REFERENCES feed_publications(version),
             digest TEXT NOT NULL, request TEXT NOT NULL, options TEXT NOT NULL, omissions TEXT NOT NULL,
-            known_at INTEGER NOT NULL, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL
+            known_at INTEGER NOT NULL, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,
+            calibration TEXT
         )
     """)
 
@@ -34,11 +35,11 @@ def conflicts(claims, booked):
                    and taken["start_at"] < candidate["end_at"]})
 
 
-def evaluate(db, rules, request, known_at, start, end, bookings):
+def evaluate(db, rules, request, known_at, start, end, bookings, context=None):
     active = feeds.active(db)
     rows = feeds.rows(db, active["feed"])
     states = operations.snapshot(db, known_at, start)
-    options, omissions = rules.propose(rows, request, states, start, end, bookings)
+    options, omissions = rules.propose(rows, request, states, start, end, bookings, context)
     identities = set()
     for item in options:
         identity = item["id"]
@@ -65,9 +66,11 @@ def get(db, plan_id):
 
 def present(plan):
     options = json.loads(plan["options"])
+    calibration_basis = json.loads(plan["calibration"]) if "calibration" in plan.keys() and plan["calibration"] else None
     return {"plan_id": plan["plan_id"], "version": plan["version"], "feed": plan["feed"], "known_at": plan["known_at"],
             "start_at": plan["start_at"], "end_at": plan["end_at"], "options": options,
-            "omissions": json.loads(plan["omissions"]), "status": "recommendations" if options else "no_match"}
+            "omissions": json.loads(plan["omissions"]), "calibration": calibration_basis,
+            "status": "recommendations" if options else "no_match"}
 
 
 def make(db, data, rules, occupied):
@@ -83,10 +86,22 @@ def make(db, data, rules, occupied):
     if previous:
         if previous["digest"] != checksum:
             raise ServiceError(409, "plan_conflict", "Use a different identifier for a new request")
+        # A retry of the same plan returns the frozen plan and its original
+        # calibration sample; history is never recomputed or replaced.
         return present(get(db, identity))
-    active, options, omissions = evaluate(db, rules, query, known, start, end, occupied(db, start, end))
-    db.execute("INSERT INTO business_plans VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-               (identity, active["version"], checksum, encode(query), encode(options), encode(omissions), known, start, end))
+    context = {"promises": calibration.open_promises(db)}
+    active, options, omissions = evaluate(db, rules, query, known, start, end, occupied(db, start, end), context)
+    basis = context.get("calibration")
+    db.execute("""
+        INSERT INTO business_plans
+            (plan_id, version, digest, request, options, omissions, known_at, start_at, end_at, calibration)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (identity, active["version"], checksum, encode(query), encode(options), encode(omissions),
+          known, start, end, encode(basis) if basis is not None else None))
+    record_seq = calibration.save_record(
+        db, plan_id=identity, issue=query["issue"], known_at=known, start_at=start, basis=basis or {})
+    calibration.record_commitment(
+        db, plan_id=identity, issue=query["issue"], basis=basis or {}, record_seq=record_seq, at=known)
     return present(get(db, identity))
 
 
